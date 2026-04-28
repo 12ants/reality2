@@ -21,6 +21,50 @@ export interface CityData {
   amenities: ParsedWay[];
 }
 
+interface CacheEntry {
+  data: CityData;
+  timestamp: number;
+  lat: number;
+  lon: number;
+}
+
+const CACHE_PREFIX = 'osm-cache-';
+const CACHE_DURATION = 24 * 60 * 60 * 1000; // 24 hours
+
+function getCacheKey(lat: number, lon: number): string {
+  const roundedLat = Math.round(lat * 1000) / 1000;
+  const roundedLon = Math.round(lon * 1000) / 1000;
+  return `${CACHE_PREFIX}${roundedLat},${roundedLon}`;
+}
+
+function getCachedData(lat: number, lon: number): CityData | null {
+  try {
+    const key = getCacheKey(lat, lon);
+    const cached = localStorage.getItem(key);
+    if (!cached) return null;
+    const entry: CacheEntry = JSON.parse(cached);
+    const age = Date.now() - entry.timestamp;
+    if (age < CACHE_DURATION) {
+      console.log('[OSM Cache] Using cached data');
+      return entry.data;
+    }
+    localStorage.removeItem(key);
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function setCachedData(lat: number, lon: number, data: CityData): void {
+  try {
+    const key = getCacheKey(lat, lon);
+    const entry: CacheEntry = { data, timestamp: Date.now(), lat, lon };
+    localStorage.setItem(key, JSON.stringify(entry));
+  } catch (e) {
+    // localStorage full or unavailable
+  }
+}
+
 export async function geocode(address: string): Promise<LocationData> {
   const res = await fetch(`https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(address)}&format=json&limit=1`);
   if (!res.ok) throw new Error('Geocoding failed');
@@ -37,7 +81,11 @@ export async function geocode(address: string): Promise<LocationData> {
 }
 
 export async function fetchOSM(lat: number, lon: number): Promise<CityData> {
-  const radius = 0.004; // roughly 400m radius
+  // Check cache first
+  const cached = getCachedData(lat, lon);
+  if (cached) return cached;
+
+  const radius = 0.006; // roughly 600m radius
   const s = lat - radius;
   const w = lon - radius;
   const n = lat + radius;
@@ -60,16 +108,67 @@ export async function fetchOSM(lat: number, lon: number): Promise<CityData> {
     out skel qt;
   `;
 
-  const res = await fetch('https://overpass-api.de/api/interpreter', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: `data=${encodeURIComponent(query)}`
-  });
+  const endpoints = [
+    'https://osm.hpi.de/overpass/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
+    'https://overpass-api.de/api/interpreter'
+  ];
 
-  if (!res.ok) throw new Error('Failed to fetch OSM data. Overpass API might be busy.');
-  const data = await res.json();
+  let lastError: Error | null = null;
 
-  return parseOSM(data, lat, lon);
+  for (const endpoint of endpoints) {
+    try {
+      console.log(`[OSM] Trying ${endpoint}...`);
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 10000);
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `data=${encodeURIComponent(query)}`,
+        signal: controller.signal
+      });
+
+      clearTimeout(timeoutId);
+
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} from ${endpoint}`);
+      }
+
+      const data = await res.json();
+      const result = parseOSM(data, lat, lon);
+      setCachedData(lat, lon, result);
+      console.log(`[OSM] Data fetched from ${endpoint}`);
+      return result;
+    } catch (error) {
+      console.warn(`[OSM] ${endpoint} failed:`, error);
+      lastError = error as Error;
+    }
+  }
+
+  // All endpoints failed, try seed data from GitHub or local
+  console.warn('[OSM] All API endpoints failed, using seed data');
+  const seedUrls = [
+    'https://raw.githubusercontent.com/USERNAME/REPO/main/src/lib/osm-seed.json', // GitHub hosted
+    '/src/lib/osm-seed.json' // local fallback
+  ];
+
+  for (const url of seedUrls) {
+    try {
+      const seedResponse = await fetch(url);
+      if (seedResponse.ok) {
+        const seedData: CityData = await seedResponse.json();
+        console.log(`[OSM] Using seed data from ${url}`);
+        setCachedData(lat, lon, seedData);
+        return seedData;
+      }
+    } catch (seedError) {
+      console.warn(`[OSM] Seed data fetch failed for ${url}:`, seedError);
+    }
+  }
+
+  throw lastError || new Error('Failed to fetch OSM data. Check connection.');
 }
 
 function parseOSM(data: any, centerLat: number, centerLon: number): CityData {
